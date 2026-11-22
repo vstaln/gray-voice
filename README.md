@@ -29,6 +29,19 @@ crashes.
 |---|---|
 | `voice_say` | Speak text through the first available of `say` (macOS), Windows `System.Speech`, `spd-say`, `espeak-ng`, `espeak`, `piper`. |
 | `voice_listen` | Transcribe a mic recording via `whisper.cpp` (`whisper-cli`) over `pw-record`/`arecord`/`sox`, or `ffmpeg` + dshow on Windows. |
+| `voice_transcribe` | Transcribe an audio file — wav, or anything `ffmpeg` can decode (ogg/opus, mp3, m4a, flac, webm) — with the speech-to-text chosen in `/voice`. Gateway plugins call this for inbound voice notes. |
+
+### Voice notes in gateway chats
+
+Discord, Telegram and Signal hand every inbound audio attachment to
+`voice_transcribe` before the turn runs, and put the words in the prompt as
+a `[voice note transcript]` block. The transcript stays in gray's session
+for that conversation; nothing is echoed back into the chat.
+
+`/voice provider` lists the speech-to-text providers and marks the active
+one; `/voice provider groq` switches, from any chat whose sender is on the
+gateway's allowlist. Providers are `local` (whisper.cpp), `groq`, `deepgram`
+and any custom endpoint configured in the `/voice` page.
 
 ## Setup
 

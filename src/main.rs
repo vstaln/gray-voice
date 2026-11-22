@@ -51,6 +51,12 @@ fn manifest() -> Value {
              "parameters": {"type": "object", "properties": {
                 "seconds": {"type": "integer"}},
              }},
+            {"name": "voice_transcribe", "label": "Transcribed", "preview": "{path}",
+             "description": "Transcribe an audio file (wav, ogg/opus, mp3, m4a, flac, webm) with the speech-to-text chosen in /voice. Gateways call it for inbound voice notes.",
+             "parameters": {"type": "object", "properties": {
+                "path": {"type": "string", "description": "absolute path to the audio file"},
+                "provider": {"type": "string", "description": "override the speech-to-text provider for this call"}},
+             "required": ["path"]}},
         ],
         "description": "speech in and out: dictation and spoken answers",
         "commands": ["/voice"], "subcommands": ["voice"],
@@ -64,6 +70,8 @@ fn manifest() -> Value {
             {"arg": "on", "description": "listen for the dictation hotkey"},
             {"arg": "off", "description": "stop listening for the hotkey"},
             {"arg": "page", "description": "open the voice panel"},
+            {"arg": "provider", "description": "list or switch the speech-to-text provider"},
+            {"arg": "transcribe", "description": "transcribe an audio file"},
         ],
         "command_descriptions": {"/voice": "speech in and out"},
         "composer_actions": [
@@ -773,19 +781,13 @@ fn local_stt_problem() -> Option<String> {
 }
 
 fn stt_problem() -> Option<String> {
-    let id = stt_active();
-    match id.as_str() {
-        "deepgram" | "groq" if provider_key(&id).is_none() => {
-            let name = STT_NAMES
-                .iter()
-                .find(|(n, _)| *n == id)
-                .map_or("", |(_, l)| l);
-            Some(format!("No {name} key \u{b7} add one in /voice"))
+    stt_available(&stt_active()).map(|p| {
+        if p.starts_with("No ") {
+            format!("{p} \u{b7} add one in /voice")
+        } else {
+            p
         }
-        "deepgram" | "groq" => None,
-        other if custom_stt(other).is_some() => None,
-        _ => local_stt_problem(),
-    }
+    })
 }
 
 fn ambient_problem() -> Option<String> {
@@ -999,8 +1001,132 @@ fn is_silence_hallucination(t: &str) -> bool {
 const NOISE: &str = "heard only room noise";
 
 fn stt_transcribe(wav: &Path) -> Result<String, String> {
-    let id = stt_active();
-    let t = match id.as_str() {
+    transcribe_with(&stt_active(), wav)
+}
+
+fn stt_providers() -> Vec<String> {
+    let mut ids: Vec<String> = STT_NAMES.iter().map(|(n, _)| (*n).to_string()).collect();
+    ids.extend(
+        custom_list("stt")
+            .iter()
+            .filter_map(|e| e["id"].as_str().map(str::to_string)),
+    );
+    ids
+}
+
+fn stt_available(id: &str) -> Option<String> {
+    match id {
+        "deepgram" | "groq" if provider_key(id).is_none() => {
+            Some(format!("No {} key", provider_label(id)))
+        }
+        "deepgram" | "groq" => None,
+        other if custom_stt(other).is_some() => None,
+        _ => local_stt_problem(),
+    }
+}
+
+fn stt_provider_list() -> String {
+    let active = stt_label_id();
+    let rows: Vec<String> = stt_providers()
+        .iter()
+        .map(|id| {
+            let mark = if *id == active {
+                "\u{25cf}"
+            } else {
+                "\u{25cb}"
+            };
+            let state = match stt_available(id) {
+                None => "ready".to_string(),
+                Some(p) => p,
+            };
+            format!("{mark} {id} \u{b7} {} \u{b7} {state}", provider_label(id))
+        })
+        .collect();
+    format!(
+        "speech-to-text  {}\n{}\n\nswitch with /voice provider <id>",
+        provider_label(&active),
+        rows.join("\n")
+    )
+}
+
+fn stt_choose(id: &str) -> Result<String, String> {
+    let id = id.trim().to_lowercase();
+    if id.is_empty() {
+        return Ok(stt_provider_list());
+    }
+    if !stt_providers().contains(&id) {
+        return Err(format!(
+            "unknown provider {id} \u{b7} {}",
+            stt_providers().join(", ")
+        ));
+    }
+    update_config(|c| c["stt"] = json!(id))?;
+    Ok(match stt_available(&id) {
+        None => format!("\u{2713} speech-to-text: {}", provider_label(&id)),
+        Some(p) => format!(
+            "\u{2713} speech-to-text: {} \u{b7} {p}",
+            provider_label(&id)
+        ),
+    })
+}
+
+fn is_wav(path: &Path) -> bool {
+    use std::io::Read;
+    let mut head = [0u8; 12];
+    let Ok(n) = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)) else {
+        return false;
+    };
+    n >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE"
+}
+
+fn to_wav(src: &Path) -> Result<PathBuf, String> {
+    if is_wav(src) {
+        return Ok(src.to_path_buf());
+    }
+    if !in_path("ffmpeg") {
+        return Err("no ffmpeg \u{b7} install it to transcribe compressed audio".into());
+    }
+    let out = std::env::temp_dir().join(format!(
+        "voice-in-{}-{}.wav",
+        std::process::id(),
+        CONFIG_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let o = Command::new("ffmpeg")
+        .args(["-hide_banner", "-loglevel", "error", "-y", "-i"])
+        .arg(src)
+        .args(["-ar", "16000", "-ac", "1"])
+        .arg(&out)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("ffmpeg: {e}"))?;
+    if !o.status.success() || !out.is_file() {
+        let _ = std::fs::remove_file(&out);
+        return Err("could not decode that audio".into());
+    }
+    Ok(out)
+}
+
+fn transcribe_file(path: &Path) -> Result<String, String> {
+    transcribe_path(path, &stt_active())
+}
+
+fn transcribe_path(path: &Path, provider: &str) -> Result<String, String> {
+    if !path.is_file() {
+        return Err(format!("no such file: {}", path.display()));
+    }
+    if let Some(p) = stt_available(provider) {
+        return Err(p);
+    }
+    let wav = to_wav(path)?;
+    let r = transcribe_with(provider, &wav);
+    if wav != path {
+        let _ = std::fs::remove_file(&wav);
+    }
+    r
+}
+
+fn transcribe_with(id: &str, wav: &Path) -> Result<String, String> {
+    let t = match id {
         "deepgram" => {
             cloud::deepgram_transcribe(&provider_key("deepgram").ok_or("No Deepgram key")?, wav)
         }
@@ -1010,17 +1136,24 @@ fn stt_transcribe(wav: &Path) -> Result<String, String> {
             None => whisper_transcribe(wav),
         },
     }?;
-    if is_silence_hallucination(&t) {
+    let trimmed = t.trim();
+    if trimmed.is_empty() {
         return Err(NOISE.into());
     }
-    Ok(t.trim().to_string())
+    Ok(trimmed.to_string())
 }
 
 fn transcribe_pcm(pcm: &[u8], tag: &str) -> Result<String, String> {
     let wav = std::env::temp_dir().join(format!("{tag}-{}.wav", std::process::id()));
     std::fs::write(&wav, wav_bytes(pcm)).map_err(|e| e.to_string())?;
     let r = if loud(&wav) {
-        stt_transcribe(&wav)
+        stt_transcribe(&wav).and_then(|t| {
+            if is_silence_hallucination(&t) {
+                Err(NOISE.into())
+            } else {
+                Ok(t)
+            }
+        })
     } else {
         Err("too quiet".into())
     };
@@ -1296,10 +1429,19 @@ fn voice_listen(a: &Value) -> Result<String, String> {
     transcribe_pcm(&pcm, "voice-listen")
 }
 
+fn voice_transcribe(a: &Value) -> Result<String, String> {
+    let path = a["path"].as_str().ok_or("path required")?;
+    match a["provider"].as_str().filter(|p| !p.trim().is_empty()) {
+        Some(p) => transcribe_path(Path::new(path), &p.trim().to_lowercase()),
+        None => transcribe_file(Path::new(path)),
+    }
+}
+
 fn tool(name: &str, args: &Value) -> Value {
     let r = match name {
         "voice_say" => voice_say(args),
         "voice_listen" => voice_listen(args),
+        "voice_transcribe" => voice_transcribe(args),
         t => Err(format!("unknown tool {t}")),
     };
     match r {
@@ -1542,6 +1684,8 @@ fn usage() -> String {
         "gray voice dictate [secs]       type what you say into the prompt",
         "gray voice say TEXT             speak it",
         "gray voice on | off             ambient listening",
+        "gray voice provider [id]        list or switch speech-to-text",
+        "gray voice transcribe PATH      transcribe an audio file",
         "gray voice                      the /voice screen",
     ]
     .join("\n")
@@ -1575,6 +1719,15 @@ fn command_run(sh: &Arc<Shared>, params: &Value) -> Value {
             Err(e) => format!("\u{2717} {e}"),
         },
         ["test"] => test_line(),
+        ["provider"] => stt_provider_list(),
+        ["provider", id] => match stt_choose(id) {
+            Ok(t) => t,
+            Err(e) => format!("\u{2717} {e}"),
+        },
+        ["transcribe", path] => match transcribe_file(Path::new(path)) {
+            Ok(t) => t,
+            Err(e) => format!("\u{2717} {e}"),
+        },
         ["status"] => status_text(false),
         ["status", "--verbose"] | ["status", "-v"] => status_text(true),
         ["setup"] => setup_text(),
@@ -1582,7 +1735,8 @@ fn command_run(sh: &Arc<Shared>, params: &Value) -> Value {
             Ok(t) => t,
             Err(e) => format!("\u{2717} {e} \u{b7} paste the key in /voice"),
         },
-        _ => "/voice [setup|status [--verbose]|on|off|test|say TEXT]".to_string(),
+        _ => "/voice [setup|status [--verbose]|on|off|test|provider [id]|transcribe PATH|say TEXT]"
+            .to_string(),
     };
     json!({"result": {"text": text}})
 }
@@ -1740,6 +1894,23 @@ fn main() {
             let on = args[0] == "on";
             match set_listen(None, on) {
                 Ok(()) => println!("Ambient {}", if on { "on" } else { "off" }),
+                Err(e) => fail(&e),
+            }
+        }
+        Some("provider") => {
+            migrate();
+            match stt_choose(args.get(1).map(String::as_str).unwrap_or("")) {
+                Ok(t) => println!("{t}"),
+                Err(e) => fail(&e),
+            }
+        }
+        Some("transcribe") => {
+            migrate();
+            let Some(path) = args.get(1) else {
+                fail("usage: gray voice transcribe PATH");
+            };
+            match transcribe_file(Path::new(path)) {
+                Ok(t) => println!("{t}"),
                 Err(e) => fail(&e),
             }
         }
