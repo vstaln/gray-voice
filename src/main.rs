@@ -1143,7 +1143,35 @@ fn transcribe_with(id: &str, wav: &Path) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+#[cfg(windows)]
+fn input_label() -> Option<String> {
+    mic_device()
+}
+
+#[cfg(not(windows))]
+fn input_label() -> Option<String> {
+    let out = Command::new("wpctl")
+        .args(["inspect", "@DEFAULT_AUDIO_SOURCE@"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    ["node.description", "node.name"].iter().find_map(|want| {
+        text.lines().find_map(|l| {
+            let (k, v) = l.trim_start_matches([' ', '*']).split_once(" = ")?;
+            (k == *want).then(|| v.trim_matches('"').to_string())
+        })
+    })
+}
+
 fn transcribe_pcm(pcm: &[u8], tag: &str) -> Result<String, String> {
+    if samples(pcm).all(|s| s == 0) {
+        return Err(match input_label() {
+            Some(d) => format!("No signal from {d} \u{b7} switch the input device"),
+            None => "No signal from the mic \u{b7} check the input device".into(),
+        });
+    }
     let wav = std::env::temp_dir().join(format!("{tag}-{}.wav", std::process::id()));
     std::fs::write(&wav, wav_bytes(pcm)).map_err(|e| e.to_string())?;
     let r = if loud(&wav) {
